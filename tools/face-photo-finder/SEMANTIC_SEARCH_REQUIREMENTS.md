@@ -89,3 +89,36 @@ Support rebuilding semantic embeddings independently of the biometric database. 
 - Which indexing controls should be exposed in Settings?
 
 These are design decisions for implementation planning, not blockers to recording the requirements.
+
+
+## 8. OCR text extraction and full-text search (additional feature)
+
+### OCR-01: Detect and extract visible text
+For cataloged images containing readable text (such as receipts, documents, signs, labels, screenshots, and computer displays), run an offline OCR engine to extract text. Preserve useful line breaks and reading order where possible. OCR failures or images without recognizable text must not block photo indexing.
+
+### OCR-02: Adjacent plain-text sidecar
+For an image such as `IMG_2045.jpg`, optionally write extracted text as UTF-8 to `IMG_2045.txt` alongside the image. Never overwrite an existing unrelated or user-authored `.txt` file. Define collision handling for `IMG_2045.jpg` and `IMG_2045.png` in the same folder; choose a deterministic non-destructive alternate name where necessary. Sidecar writing must be configurable because photo directories may be read-only or managed by external sync software.
+
+### OCR-03: Indexed text retrieval
+Index OCR content in SQLite FTS5 (or an equivalently suitable local full-text index) linked to the existing photo catalog. Support keyword and quoted-phrase search and return the matching photos, ideally with short highlighted text snippets. Sidecar creation must not be required for OCR search to work.
+
+### OCR-04: Unified search
+Expose OCR text search alongside semantic visual search and existing people/metadata filters. Support choosing text-only, visual-only, or combined searches with clearly defined ranking and filter semantics; do not assume a text-image similarity score is directly comparable to an FTS score.
+
+### OCR-05: Incremental processing and consistency
+Cache OCR output using image fingerprints and OCR engine/version. Reprocess new or changed images; avoid rerunning unchanged images. Handle renamed, moved, deleted, and unavailable images consistently with the catalog and sidecar ownership policy. Never delete or modify user-authored text files.
+
+### OCR-06: Privacy, safety, and performance
+OCR processing and text search must work locally, without uploading image content or extracted text. Treat extracted text as potentially sensitive, restrict exposure to the same local access controls as photos, and sanitize displayed snippets. Use bounded background processing and provide progress and error reporting.
+
+### OCR-07: Quality and language support
+Evaluate an offline OCR engine for printed text, screenshots, rotated photos, and receipts. Record supported languages and document limitations for handwriting, poor focus, perspective distortion, and small text. Allow later expansion to multilingual OCR without requiring a new database architecture.
+
+### OCR acceptance criteria
+- A photo containing a known test phrase is discoverable through a text query even if its filename and tags do not contain that phrase.
+- When sidecars are enabled and the destination is writable, extracted text appears in a same-stem adjacent UTF-8 text file, except when collision-safe naming is necessary.
+- Existing user-created text files remain unchanged, including in filename-collision cases.
+- Reopening the application retains the OCR index; unchanged photos do not require repeated OCR.
+- Text search respects existing gallery visibility and metadata filters.
+- OCR failure, read-only directories, and interrupted background indexing do not corrupt the photo catalog or source files.
+- Automated tests cover phrase matching, sidecar collisions, incremental invalidation, and sensitive-text display handling.
