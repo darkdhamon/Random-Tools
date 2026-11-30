@@ -97,10 +97,13 @@ These are design decisions for implementation planning, not blockers to recordin
 For cataloged images containing readable text (such as receipts, documents, signs, labels, screenshots, and computer displays), run an offline OCR engine to extract text. Preserve useful line breaks and reading order where possible. OCR failures or images without recognizable text must not block photo indexing.
 
 ### OCR-02: Adjacent plain-text sidecar
-For an image such as `IMG_2045.jpg`, optionally write extracted text as UTF-8 to `IMG_2045.txt` alongside the image. Never overwrite an existing unrelated or user-authored `.txt` file. Define collision handling for `IMG_2045.jpg` and `IMG_2045.png` in the same folder; choose a deterministic non-destructive alternate name where necessary. Sidecar writing must be configurable because photo directories may be read-only or managed by external sync software.
+**Preferred storage:** embed extracted OCR text into image metadata, using XMP where safely supported by the format and available tooling, so the text travels with the image. Keep a searchable copy in SQLite FTS5. Where embedded metadata is unsupported, unsafe, or unwritable, retain the text in SQLite and optionally offer a collision-safe UTF-8 sidecar. Never overwrite unrelated or user-authored sidecars.
+
+### OCR-02A: Safe metadata writing and verification
+Metadata writing must be opt-in/configurable, preserve image pixels, dimensions, orientation, and pre-existing metadata, and use atomic replacement or equivalent recovery safeguards. Verify the modified image decodes correctly before accepting the write; keep a recoverable original on failure. Avoid endless reindexing caused solely by application-authored metadata changes. Document format-specific support and compatibility limitations, including applications that may ignore OCR XMP fields.
 
 ### OCR-03: Indexed text retrieval
-Index OCR content in SQLite FTS5 (or an equivalently suitable local full-text index) linked to the existing photo catalog. Support keyword and quoted-phrase search and return the matching photos, ideally with short highlighted text snippets. Sidecar creation must not be required for OCR search to work.
+Index OCR content in SQLite FTS5 (or an equivalently suitable local full-text index) linked to the existing photo catalog. Support keyword and quoted-phrase search and return the matching photos, ideally with short highlighted text snippets. Embedded metadata or sidecar creation must not be required for OCR search to work.
 
 ### OCR-04: Unified search
 Expose OCR text search alongside semantic visual search and existing people/metadata filters. Support choosing text-only, visual-only, or combined searches with clearly defined ranking and filter semantics; do not assume a text-image similarity score is directly comparable to an FTS score.
@@ -116,8 +119,10 @@ Evaluate an offline OCR engine for printed text, screenshots, rotated photos, an
 
 ### OCR acceptance criteria
 - A photo containing a known test phrase is discoverable through a text query even if its filename and tags do not contain that phrase.
-- When sidecars are enabled and the destination is writable, extracted text appears in a same-stem adjacent UTF-8 text file, except when collision-safe naming is necessary.
+- When metadata embedding is enabled and supported, OCR text is written to an appropriate metadata field, and the resulting image remains readable with its original visual content and orientation intact.
+- For unsupported or read-only formats, the SQLite OCR index remains usable; optional sidecar fallback must be non-destructive.
 - Existing user-created text files remain unchanged, including in filename-collision cases.
+- Existing image metadata is preserved, and metadata-write failures do not destroy or corrupt originals.
 - Reopening the application retains the OCR index; unchanged photos do not require repeated OCR.
 - Text search respects existing gallery visibility and metadata filters.
 - OCR failure, read-only directories, and interrupted background indexing do not corrupt the photo catalog or source files.
