@@ -61,9 +61,29 @@ class ProjectStore:
             rules_path.parent.mkdir(parents=True, exist_ok=True)
             rules_path.write_text(DEFAULT_RULES_MARKDOWN, encoding="utf-8")
         SettingsStore.for_project(resolved).ensure_exists()
+        self.ensure_git_exclude(resolved)
         projects.append(project)
         self.save(projects)
         return project
+
+    @staticmethod
+    def ensure_git_exclude(project: Path) -> None:
+        dot_git = project / ".git"
+        if dot_git.is_dir():
+            git_directory = dot_git
+        elif dot_git.is_file():
+            marker = dot_git.read_text(encoding="utf-8").strip()
+            if not marker.casefold().startswith("gitdir:"):
+                return
+            git_directory = (project / marker.split(":", 1)[1].strip()).resolve()
+        else:
+            return
+        exclude = git_directory / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+        if ".ollama-agent/" not in existing.splitlines():
+            separator = "" if not existing or existing.endswith("\n") else "\n"
+            exclude.write_text(existing + separator + ".ollama-agent/\n", encoding="utf-8")
 
     def remove(self, name: str) -> None:
         projects = [project for project in self.load() if project.name != name]

@@ -28,7 +28,7 @@ class ChromeControllerTests(unittest.TestCase):
             result = browser.type_text("#query", "hello")
             browser._driver.find_element.assert_called_once_with("css selector", "#query")
             element.clear.assert_called_once()
-            element.send_keys.assert_called_once_with("hello")
+            self.assertEqual([call.args[0] for call in element.send_keys.call_args_list], list("hello"))
             self.assertIn("#query", result)
 
 

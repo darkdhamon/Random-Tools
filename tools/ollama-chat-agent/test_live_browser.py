@@ -37,6 +37,9 @@ class LiveChromeTests(unittest.TestCase):
                 try:
                     page = browser.open_url(f"http://127.0.0.1:{server.server_port}/")
                     self.assertIn("Agent Browser Test", page)
+                    elements = browser.interactive_elements()
+                    self.assertIn("#query", elements)
+                    self.assertIn("#apply", elements)
                     browser.type_text("#query", "Chrome tool verified")
                     page = browser.click("#apply")
                     self.assertIn("Chrome tool verified", page)

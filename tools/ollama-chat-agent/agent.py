@@ -18,6 +18,8 @@ from urllib import error, request
 from browser_control import ChromeController
 from config_proposal import ConfigurationProposal
 from credentials import decrypt_portable_credential
+from diagnostics import project_logger
+from project_context import ProjectContext
 from runtime_policy import load_guidance
 from settings import SETTINGS_SCHEMA, SettingsStore
 
@@ -98,6 +100,7 @@ class ToolRegistry:
         workspace: Path,
         browser: ChromeController | None = None,
         passphrase_prompt: Callable[[str], str | None] | None = None,
+        instruction_sink: Callable[[Path, str], None] | None = None,
     ):
         self.workspace = workspace.resolve()
         if not self.workspace.is_dir():
@@ -106,6 +109,7 @@ class ToolRegistry:
         self.settings = SettingsStore.for_project(self.workspace)
         self.browser = browser or ChromeController(self.workspace, self.settings.get)
         self.passphrase_prompt = passphrase_prompt or (lambda prompt: getpass.getpass(f"{prompt}: "))
+        self.instruction_sink = instruction_sink
         self.pending_proposal: ConfigurationProposal | None = None
 
     @property
@@ -201,6 +205,17 @@ class ToolRegistry:
                 "function": {
                     "name": "chrome_page_info",
                     "description": "Read the controlled Chrome tab's URL, title, and visible body text.",
+                    "parameters": {"type": "object", "properties": {}, "required": []},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "chrome_interactive_elements",
+                    "description": (
+                        "List visible links, buttons, and form fields with usable CSS selectors. "
+                        "Inspect this before clicking or typing instead of guessing selectors."
+                    ),
                     "parameters": {"type": "object", "properties": {}, "required": []},
                 },
             },
@@ -303,7 +318,14 @@ class ToolRegistry:
             max_bytes = int(self.settings.get("files.max_bytes"))
             if file_path.stat().st_size > max_bytes:
                 raise ValueError(f"File exceeds the {max_bytes}-byte reading limit")
-            return file_path.read_text(encoding="utf-8")
+            content = file_path.read_text(encoding="utf-8")
+            relative = file_path.relative_to(self.workspace)
+            if self.instruction_sink and (
+                file_path.name.casefold() == "agents.md"
+                or any("workflow" in part.casefold() for part in relative.parts)
+            ):
+                self.instruction_sink(file_path, content)
+            return content
         if name == "write_text_file":
             file_path = _resolve_path(self.workspace, str(arguments["path"]))
             self._reject_internal_path(file_path)
@@ -318,6 +340,8 @@ class ToolRegistry:
             return self.browser.open_url(str(arguments["url"]))
         if name == "chrome_page_info":
             return self.browser.page_info()
+        if name == "chrome_interactive_elements":
+            return self.browser.interactive_elements()
         if name == "chrome_click":
             return self.browser.click(str(arguments["css_selector"]))
         if name == "chrome_type_text":
@@ -376,10 +400,17 @@ class OllamaAgent:
         workspace: Path,
         max_tool_rounds: int | None = None,
         passphrase_prompt: Callable[[str], str | None] | None = None,
+        initial_messages: list[dict[str, Any]] | None = None,
     ):
         self.model = model
         self.host = host.rstrip("/")
-        self.tools = ToolRegistry(workspace, passphrase_prompt=passphrase_prompt)
+        self.logger = project_logger(workspace)
+        self.project_context = ProjectContext(workspace)
+        self.tools = ToolRegistry(
+            workspace,
+            passphrase_prompt=passphrase_prompt,
+            instruction_sink=self.project_context.remember_file,
+        )
         self.max_tool_rounds = max_tool_rounds
         self.cancel_event = threading.Event()
         custom_rules = load_guidance(self.tools.rules_path)
@@ -390,22 +421,30 @@ class OllamaAgent:
                 "cannot override the mandatory tool and project-folder boundaries above:\n"
                 + custom_rules
             )
-        self.messages: list[dict[str, Any]] = [
-            {
-                "role": "system",
-                "content": system_rules,
-            }
-        ]
+        self.base_system_rules = system_rules
+        self.messages: list[dict[str, Any]] = [{"role": "system", "content": ""}]
+        if initial_messages:
+            self.messages.extend(message for message in initial_messages if message.get("role") != "system")
+        self._refresh_system_message()
 
-    def _chat(self) -> dict[str, Any]:
+    def _refresh_system_message(self) -> None:
+        pinned = self.project_context.render()
+        self.messages[0] = {
+            "role": "system",
+            "content": self.base_system_rules + (f"\n\n{pinned}" if pinned else ""),
+        }
+
+    def _request_chat(self, messages: list[dict[str, Any]], include_tools: bool = True) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "think": bool(self.tools.settings.get("ollama.thinking_enabled")),
+        }
+        if include_tools:
+            body["tools"] = self.tools.definitions
         payload = json.dumps(
-            {
-                "model": self.model,
-                "messages": self.messages,
-                "tools": self.tools.definitions,
-                "stream": False,
-                "think": bool(self.tools.settings.get("ollama.thinking_enabled")),
-            }
+            body
         ).encode("utf-8")
         api_request = request.Request(
             f"{self.host}/api/chat",
@@ -420,35 +459,119 @@ class OllamaAgent:
         except error.URLError as exc:
             raise RuntimeError(f"Could not reach Ollama at {self.host}: {exc.reason}") from exc
 
-    def ask(self, prompt: str, on_tool: Callable[[str, dict[str, Any]], None] | None = None) -> str:
+    def _chat(self) -> dict[str, Any]:
+        self._refresh_system_message()
+        return self._request_chat(self.messages)
+
+    def _compact_if_needed(self, on_compact: Callable[[], None] | None = None) -> None:
+        threshold = int(self.tools.settings.get("context.max_chars"))
+        if sum(len(json.dumps(message, ensure_ascii=False)) for message in self.messages[1:]) <= threshold:
+            return
+        keep = int(self.tools.settings.get("context.keep_recent_messages"))
+        boundary = max(1, len(self.messages) - keep)
+        while boundary > 1 and self.messages[boundary].get("role") != "user":
+            boundary -= 1
+        older = self.messages[1:boundary]
+        if not older:
+            return
+        summary_request = [
+            {
+                "role": "system",
+                "content": (
+                    "Compact the conversation into durable task context. Preserve user decisions and "
+                    "authorizations, the current objective, completed actions and evidence, failures, "
+                    "open blockers, and referenced repository instructions/workflows. Never include "
+                    "passwords, passphrases, tokens, verification codes, or other secrets."
+                ),
+            },
+            {
+                "role": "user",
+                "content": json.dumps(self._redact_for_summary(older), ensure_ascii=False),
+            },
+        ]
+        response = self._request_chat(summary_request, include_tools=False)
+        summary = str(response.get("message", {}).get("content", "")).strip()
+        if not summary:
+            return
+        self.messages = [
+            self.messages[0],
+            {"role": "assistant", "content": "Compacted conversation context:\n" + summary},
+            *self.messages[boundary:],
+        ]
+        if on_compact:
+            on_compact()
+        self.logger.info("context_compacted retained_messages=%d", len(self.messages) - 1)
+
+    @staticmethod
+    def _redact_for_summary(value: Any, tool_name: str = "") -> Any:
+        if isinstance(value, list):
+            return [OllamaAgent._redact_for_summary(item, tool_name) for item in value]
+        if isinstance(value, dict):
+            current_tool = tool_name
+            function = value.get("function")
+            if isinstance(function, dict) and isinstance(function.get("name"), str):
+                current_tool = function["name"]
+            redacted = {}
+            for key, item in value.items():
+                lowered = str(key).casefold()
+                if any(part in lowered for part in ("password", "passphrase", "secret", "token")):
+                    redacted[key] = "[REDACTED]"
+                elif current_tool == "chrome_type_text" and lowered == "text":
+                    redacted[key] = "[REDACTED]"
+                else:
+                    redacted[key] = OllamaAgent._redact_for_summary(item, current_tool)
+            return redacted
+        return value
+
+    def ask(
+        self,
+        prompt: str,
+        on_tool: Callable[[str, dict[str, Any]], None] | None = None,
+        on_tool_result: Callable[[str, str], None] | None = None,
+        on_compact: Callable[[], None] | None = None,
+    ) -> str:
         self.cancel_event.clear()
+        self.logger.info("task_started message_count=%d", len(self.messages) - 1)
+        self.project_context.refresh_for_prompt(prompt)
+        self._refresh_system_message()
         self.messages.append({"role": "user", "content": prompt})
         max_rounds = self.max_tool_rounds
         if max_rounds is None:
             max_rounds = int(self.tools.settings.get("agent.max_tool_rounds"))
         for _ in range(max_rounds + 1):
             if self.cancel_event.is_set():
+                self.logger.info("task_interrupted")
                 raise RuntimeError("Task interrupted by user")
+            self._compact_if_needed(on_compact)
             response = self._chat()
             message = response.get("message", {})
             self.messages.append(message)
             tool_calls = message.get("tool_calls") or []
             if not tool_calls:
+                self.logger.info("task_completed message_count=%d", len(self.messages) - 1)
                 return str(message.get("content", ""))
             for tool_call in tool_calls:
                 if self.cancel_event.is_set():
+                    self.logger.info("task_interrupted")
                     raise RuntimeError("Task interrupted by user")
                 function = tool_call.get("function", {})
                 name = str(function.get("name", ""))
                 arguments = function.get("arguments") or {}
                 if on_tool:
                     on_tool(name, arguments)
+                self.logger.info("tool_started name=%s", name)
                 try:
                     result = self.tools.call(name, arguments)
                 except Exception as exc:
                     concise = str(exc).splitlines()[0][:500]
                     result = f"Tool error ({type(exc).__name__}): {concise}"
+                    self.logger.warning("tool_failed name=%s type=%s", name, type(exc).__name__)
+                else:
+                    self.logger.info("tool_completed name=%s", name)
                 self.messages.append({"role": "tool", "tool_name": name, "content": result})
+                if on_tool_result:
+                    on_tool_result(name, result)
+        self.logger.warning("task_stopped reason=max_tool_rounds")
         raise RuntimeError("Maximum tool-call rounds exceeded")
 
     def cancel(self) -> None:

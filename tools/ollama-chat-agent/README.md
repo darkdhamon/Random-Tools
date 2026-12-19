@@ -34,9 +34,13 @@ python -m pip install -r requirements.txt
 python desktop.py
 ```
 
-Use **Add** to choose a folder and assign a project name. Projects persist between launches in `%LOCALAPPDATA%\OllamaChatAgent\projects.json`. Selecting a project starts a fresh conversation whose file operations are rooted in that folder. The model can list, read, create, and replace text files there, and can open, inspect, click, or type in the controlled Chrome window.
+Use **Add** to choose a folder and assign a project name. Projects persist between launches in `%LOCALAPPDATA%\OllamaChatAgent\projects.json`. Selecting a project restores its most recent conversation or creates the first one; all file operations are rooted in that folder. The model can list, read, create, and replace text files there, and can open, inspect, click, or type in the controlled Chrome window.
+
+Each project can contain multiple persistent conversations. Use **New conversation** in the sidebar to start another thread, and select any earlier thread to restore its compacted/recent context. Conversation files live under the protected `.ollama-agent/conversations` directory with sensitive tool arguments redacted. The app adds `.ollama-agent/` to the repository's local Git exclude file when possible so runtime state does not appear as source changes.
 
 Model thinking is enabled by default. The agent is instructed to continue pursuing the requested outcome until it completes, encounters a genuine user-only blocker, or you click **Stop**. The maximum-tool-round setting is an adjustable emergency ceiling rather than a normal stopping target.
+
+The project root `AGENTS.md` is pinned into every conversation. Workflow Markdown whose filename matches the active request is loaded automatically, and any AGENTS/workflow file read during work is pinned for the remainder of the conversation. Older messages are compacted into a durable task summary at the configurable context threshold while the pinned instructions and recent messages remain verbatim.
 
 The **Settings** page is generated from the definitions in `settings.py`. Boolean permissions appear as on/off controls and numeric settings appear as sliders. Adding a new definition to that schema automatically adds its validated control. Saving updates the active project's `.ollama-agent/settings.json`; **Reload from JSON** imports manual file edits. A stale Settings page refuses to overwrite a JSON file that changed after the page loaded.
 
@@ -45,6 +49,10 @@ Webpages are untrusted input. Review requests that would upload files, disclose 
 ### Standalone runtime boundaries
 
 This application is independent of Codex and does not use or require Codex Computer Use. Its browser support is implemented directly with Selenium and its own local runtime rules. The exposed browser tools can navigate HTTP(S), read page text, click CSS-selected elements, and type text. There is no shell execution, arbitrary JavaScript, file-upload, browser-profile escape, or unrestricted filesystem tool. These code-level limits remain in force even when the model is instructed otherwise.
+
+Browser actions are visible by default: the controlled page scrolls targets into view, animates an on-page cursor, highlights the target, and types character-by-character. Delays are adjustable on the Settings page. The agent can inspect visible interactive elements and their generated selectors before acting. Dead or disconnected WebDriver sessions are recreated once automatically; normal website/DNS errors remain ordinary tool errors rather than being mislabeled as browser crashes.
+
+Non-sensitive rotating diagnostics are written to `.ollama-agent/logs/app.log`, with three backups, alongside Selenium's `.ollama-agent/chromedriver.log`. Application logs record model/task lifecycle, tool names and success/failure types, compaction, navigation hostnames, and browser recovery. They intentionally omit prompts, tool arguments, page contents, URLs beyond hostname, credentials, and other sensitive values.
 
 The authoritative enforceable configuration is `.ollama-agent/settings.json`. It contains validated tool permissions and numeric runtime settings. Values are reread at execution time, so saving a UI or manual JSON change immediately affects the next tool call. Unknown keys, incorrect types, and out-of-range values fail closed. Future repeatable-task capabilities—Git, for example—can add their own tool and permission definition to the same schema; this version does not expose Git or shell execution.
 

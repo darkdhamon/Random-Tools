@@ -11,6 +11,7 @@ from typing import Any, Literal
 TOOL_NAMES = (
     "get_local_time", "calculate", "list_files", "read_text_file", "write_text_file",
     "chrome_open_url", "chrome_page_info", "chrome_click", "chrome_type_text",
+    "chrome_interactive_elements",
     "propose_configuration",
     "chrome_fill_portable_credential",
 )
@@ -48,6 +49,17 @@ SETTINGS_SCHEMA = PERMISSION_SETTINGS + (
                       "Largest file the agent may read or write, in bytes.", 1_000, 5_000_000, 1_000),
     SettingDefinition("browser.max_page_text_chars", "Maximum page text", "Browser", "integer", 20_000,
                       "Maximum visible page characters returned to the model.", 1_000, 100_000, 1_000),
+    SettingDefinition("browser.visual_actions", "Show browser actions", "Browser", "boolean", True,
+                      "Animate a visible cursor and highlight browser targets."),
+    SettingDefinition("browser.action_delay_ms", "Mouse action duration", "Browser", "integer", 600,
+                      "Milliseconds used for visible cursor movement.", 0, 2000, 100),
+    SettingDefinition("browser.typing_delay_ms", "Typing delay", "Browser", "integer", 45,
+                      "Milliseconds between visible typed characters.", 0, 250, 5),
+    SettingDefinition("context.max_chars", "Context compaction threshold", "Context", "integer", 120_000,
+                      "Compact conversation history after this many approximate characters.",
+                      20_000, 500_000, 10_000),
+    SettingDefinition("context.keep_recent_messages", "Recent messages to keep", "Context", "integer", 16,
+                      "Messages preserved verbatim when older context is compacted.", 4, 50),
 )
 
 SETTINGS_BY_KEY = {definition.key: definition for definition in SETTINGS_SCHEMA}

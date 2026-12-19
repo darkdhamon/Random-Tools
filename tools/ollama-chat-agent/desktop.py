@@ -11,6 +11,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from agent import DEFAULT_HOST, DEFAULT_MODEL, OllamaAgent
 from config_proposal import ConfigurationProposal
+from conversations import Conversation, ConversationStore
 from credentials import redact_tool_arguments
 from projects import Project, ProjectStore
 from settings import SETTINGS_SCHEMA, SettingsStore
@@ -41,7 +42,16 @@ class SettingsEditor(ttk.Frame):
         store.ensure_exists()
         values = store.load()
         self.settings_fingerprint = hashlib.sha256(store.path.read_bytes()).hexdigest()
-        ttk.Label(self, text=f"Settings — {project.name}", font=("Segoe UI", 13, "bold")).grid(
+        canvas = tk.Canvas(self, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(self, orient=tk.VERTICAL, command=canvas.yview)
+        container = ttk.Frame(canvas, padding=(0, 0, 8, 8))
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        window_id = canvas.create_window((0, 0), window=container, anchor=tk.NW)
+        container.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window_id, width=event.width))
+        ttk.Label(container, text=f"Settings — {project.name}", font=("Segoe UI", 13, "bold")).grid(
             row=0, column=0, columnspan=3, sticky=tk.W, pady=(0, 8)
         )
         row = 1
@@ -49,18 +59,18 @@ class SettingsEditor(ttk.Frame):
         for definition in SETTINGS_SCHEMA:
             if definition.section != section:
                 section = definition.section
-                ttk.Label(self, text=section, font=("Segoe UI", 11, "bold")).grid(
+                ttk.Label(container, text=section, font=("Segoe UI", 11, "bold")).grid(
                     row=row, column=0, columnspan=3, sticky=tk.W, pady=(8, 2)
                 )
                 row += 1
-            ttk.Label(self, text=definition.label).grid(row=row, column=0, sticky=tk.W, padx=(0, 10))
+            ttk.Label(container, text=definition.label).grid(row=row, column=0, sticky=tk.W, padx=(0, 10))
             if definition.kind == "boolean":
                 variable = tk.BooleanVar(value=bool(values[definition.key]))
-                control = ttk.Checkbutton(self, variable=variable, text="Allowed")
+                control = ttk.Checkbutton(container, variable=variable, text="Allowed")
             else:
                 variable = tk.IntVar(value=int(values[definition.key]))
                 control = tk.Scale(
-                    self,
+                    container,
                     variable=variable,
                     from_=definition.minimum,
                     to=definition.maximum,
@@ -70,15 +80,15 @@ class SettingsEditor(ttk.Frame):
                 )
             self.variables[definition.key] = variable
             control.grid(row=row, column=1, sticky=tk.W)
-            ttk.Label(self, text=definition.description, foreground="#555555").grid(
+            ttk.Label(container, text=definition.description, foreground="#555555").grid(
                 row=row, column=2, sticky=tk.W, padx=(10, 0)
             )
             row += 1
-        ttk.Button(self, text="Save settings", command=self._save).grid(row=row, column=0, sticky=tk.W, pady=(12, 0))
-        ttk.Button(self, text="Reload from JSON", command=lambda: self.load_project(project)).grid(
+        ttk.Button(container, text="Save settings", command=self._save).grid(row=row, column=0, sticky=tk.W, pady=(12, 0))
+        ttk.Button(container, text="Reload from JSON", command=lambda: self.load_project(project)).grid(
             row=row, column=1, sticky=tk.W, pady=(12, 0)
         )
-        self.columnconfigure(2, weight=1)
+        container.columnconfigure(2, weight=1)
 
     def _save(self) -> None:
         if self.project is None:
@@ -102,10 +112,14 @@ class DesktopApp:
         self.root = root
         self.store = store or ProjectStore()
         self.projects: list[Project] = []
+        self.conversations: list[Conversation] = []
+        self.current_project: Project | None = None
+        self.current_conversation: Conversation | None = None
         self.agent: OllamaAgent | None = None
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.transcript_entries: list[tuple[str, str, str | None]] = []
         self.sensitive_visible = False
+        self.busy = False
 
         root.title("Local Ollama Agent")
         root.geometry("1050x700")
@@ -119,13 +133,18 @@ class DesktopApp:
         outer.add(right, weight=4)
 
         ttk.Label(sidebar, text="Projects", font=("Segoe UI", 12, "bold")).pack(anchor=tk.W)
-        self.project_list = tk.Listbox(sidebar, exportselection=False)
-        self.project_list.pack(fill=tk.BOTH, expand=True, pady=8)
+        self.project_list = tk.Listbox(sidebar, exportselection=False, height=6)
+        self.project_list.pack(fill=tk.X, pady=(8, 4))
         self.project_list.bind("<<ListboxSelect>>", self._select_project)
         buttons = ttk.Frame(sidebar)
         buttons.pack(fill=tk.X)
         ttk.Button(buttons, text="Add", command=self._add_project).pack(side=tk.LEFT, expand=True, fill=tk.X)
         ttk.Button(buttons, text="Remove", command=self._remove_project).pack(side=tk.LEFT, expand=True, fill=tk.X)
+        ttk.Label(sidebar, text="Conversations", font=("Segoe UI", 11, "bold")).pack(anchor=tk.W, pady=(12, 0))
+        self.conversation_list = tk.Listbox(sidebar, exportselection=False)
+        self.conversation_list.pack(fill=tk.BOTH, expand=True, pady=4)
+        self.conversation_list.bind("<<ListboxSelect>>", self._select_conversation)
+        ttk.Button(sidebar, text="New conversation", command=self._new_conversation).pack(fill=tk.X)
 
         notebook = ttk.Notebook(right)
         notebook.pack(fill=tk.BOTH, expand=True)
@@ -189,37 +208,135 @@ class DesktopApp:
         if not selection:
             return
         project = self.projects[selection[0]]
+        ProjectStore.ensure_git_exclude(project.folder)
         if not messagebox.askyesno("Remove project", f"Remove {project.name}? Files will not be deleted."):
             return
         self.store.remove(project.name)
+        self._save_current_conversation()
         if self.agent is not None:
             self.agent.close()
         self.agent = None
+        self.current_project = None
+        self.current_conversation = None
+        self.conversations = []
+        self.conversation_list.delete(0, tk.END)
         self._reload_projects()
         self.project_label.config(text="Select or add a project")
         self.settings_editor._show_empty()
         self.send_button.config(state=tk.DISABLED)
-        self.stop_button.config(state=tk.NORMAL)
+        self.stop_button.config(state=tk.DISABLED)
 
     def _select_project(self, _event=None) -> None:
+        if self.busy:
+            messagebox.showinfo("Task in progress", "Stop or finish the active task before switching projects.")
+            return
         selection = self.project_list.curselection()
         if not selection:
             return
         project = self.projects[selection[0]]
+        self._save_current_conversation()
         self._hide_sensitive_details()
         if self.agent is not None:
             self.agent.close()
+        self.agent = None
+        self.current_project = project
+        self.current_conversation = None
+        self.settings_editor.load_project(project)
+        self.project_label.config(text=f"{project.name} — {project.folder}")
+        self._reload_conversations()
+        if not self.conversations:
+            ConversationStore(project.folder).create()
+            self._reload_conversations()
+        if self.conversations:
+            self.conversation_list.selection_set(0)
+            self._select_conversation()
+
+    def _reload_conversations(self) -> None:
+        self.conversations = (
+            ConversationStore(self.current_project.folder).list() if self.current_project else []
+        )
+        self.conversation_list.delete(0, tk.END)
+        for conversation in self.conversations:
+            self.conversation_list.insert(tk.END, conversation.title)
+
+    def _new_conversation(self) -> None:
+        if self.busy:
+            messagebox.showinfo("Task in progress", "Stop or finish the active task before starting another conversation.")
+            return
+        if self.current_project is None:
+            return
+        self._save_current_conversation()
+        conversation = ConversationStore(self.current_project.folder).create()
+        self._reload_conversations()
+        index = next(i for i, item in enumerate(self.conversations) if item.id == conversation.id)
+        self.conversation_list.selection_clear(0, tk.END)
+        self.conversation_list.selection_set(index)
+        self._select_conversation()
+
+    def _select_conversation(self, _event=None) -> None:
+        if self.busy:
+            messagebox.showinfo("Task in progress", "Stop or finish the active task before switching conversations.")
+            return
+        selection = self.conversation_list.curselection()
+        if not selection or self.current_project is None:
+            return
+        selected = self.conversations[selection[0]]
+        if self.current_conversation and selected.id == self.current_conversation.id:
+            return
+        self._save_current_conversation()
+        if self.agent is not None:
+            self.agent.close()
+        self.current_conversation = ConversationStore(self.current_project.folder).load(selected.id)
         self.agent = OllamaAgent(
             DEFAULT_MODEL,
             DEFAULT_HOST,
-            project.folder,
+            self.current_project.folder,
             passphrase_prompt=self._request_passphrase,
+            initial_messages=self.current_conversation.messages,
         )
-        self.settings_editor.load_project(project)
-        self.project_label.config(text=f"{project.name} — {project.folder}")
+        self._restore_transcript()
         self.send_button.config(state=tk.NORMAL)
-        self._append("system", f"Project selected: {project.folder}")
+        self.project_label.config(
+            text=f"{self.current_project.name} — {self.current_conversation.title}"
+        )
         self.prompt.focus_set()
+
+    def _restore_transcript(self) -> None:
+        self.transcript_entries = []
+        if self.current_project:
+            self.transcript_entries.append(
+                ("system", f"Project selected: {self.current_project.folder}", None)
+            )
+        if self.current_conversation:
+            for message in self.current_conversation.messages:
+                role = str(message.get("role", ""))
+                content = str(message.get("content", ""))
+                if role in {"user", "assistant"} and content:
+                    self.transcript_entries.append(("you" if role == "user" else "agent", content, None))
+                for call in message.get("tool_calls") or []:
+                    function = call.get("function", {})
+                    self.transcript_entries.append(
+                        ("tool", f"{function.get('name', '')} {function.get('arguments', {})}", None)
+                    )
+                if role == "tool" and content.startswith("Tool error"):
+                    self.transcript_entries.append(("tool-result", content, None))
+        self._render_transcript()
+
+    def _save_current_conversation(self) -> None:
+        if self.current_project is None or self.current_conversation is None or self.agent is None:
+            return
+        messages = [message for message in self.agent.messages if message.get("role") != "system"]
+        title = self.current_conversation.title
+        if title == "New conversation":
+            first_user = next(
+                (str(message.get("content", "")) for message in messages if message.get("role") == "user"),
+                "",
+            )
+            if first_user:
+                title = ConversationStore.title_from_prompt(first_user)
+        saved = Conversation(self.current_conversation.id, title, self.current_conversation.updated_at, messages)
+        ConversationStore(self.current_project.folder).save(saved)
+        self.current_conversation = saved
 
     def _append(self, role: str, text: str, sensitive_text: str | None = None) -> None:
         self.transcript_entries.append((role, text, sensitive_text))
@@ -241,6 +358,8 @@ class DesktopApp:
         self.prompt.delete(0, tk.END)
         self._append("you", text)
         self.send_button.config(state=tk.DISABLED)
+        self.stop_button.config(state=tk.NORMAL)
+        self.busy = True
         self.status.config(text="Working locally…")
         agent = self.agent
 
@@ -255,6 +374,11 @@ class DesktopApp:
                             f"{name} {args}",
                         ),
                     )),
+                    on_tool_result=lambda name, result: (
+                        self.events.put(("tool_result", f"{name}: {result}"))
+                        if result.startswith("Tool error") else None
+                    ),
+                    on_compact=lambda: self.events.put(("compacted", "Older context compacted.")),
                 )
                 self.events.put(("reply", reply))
                 if agent.tools.pending_proposal is not None:
@@ -272,6 +396,8 @@ class DesktopApp:
                 if kind == "tool":
                     redacted, sensitive = text
                     self._append("tool", str(redacted), str(sensitive))
+                elif kind == "tool_result":
+                    self._append("tool-result", str(text))
                 elif kind == "secret_request":
                     prompt, response = text
                     secret = simpledialog.askstring(
@@ -291,13 +417,18 @@ class DesktopApp:
                         self.root.after(60_000, self._hide_sensitive_details)
                     else:
                         messagebox.showerror("Sensitive details remain hidden", str(message))
+                elif kind == "compacted":
+                    self._append("system", str(text))
                 elif kind == "proposal":
                     self._show_proposal(text)
                 else:
                     self._append("agent" if kind == "reply" else "error", str(text))
                     self.send_button.config(state=tk.NORMAL if self.agent else tk.DISABLED)
                     self.stop_button.config(state=tk.DISABLED)
+                    self.busy = False
                     self.status.config(text=f"Model: {DEFAULT_MODEL}")
+                    self._save_current_conversation()
+                    self._refresh_conversation_list_selection()
         except queue.Empty:
             pass
         self.root.after(100, self._poll_events)
@@ -344,11 +475,15 @@ class DesktopApp:
                 self.settings_editor.load_project(current)
                 if self.agent is not None:
                     self.agent.close()
+                previous_messages = [
+                    message for message in self.agent.messages if message.get("role") != "system"
+                ] if self.agent is not None else []
                 self.agent = OllamaAgent(
                     DEFAULT_MODEL,
                     DEFAULT_HOST,
                     current.folder,
                     passphrase_prompt=self._request_passphrase,
+                    initial_messages=previous_messages,
                 )
             window.destroy()
             self._append("system", "Approved configuration applied exactly as reviewed.")
@@ -357,10 +492,21 @@ class DesktopApp:
         ttk.Button(buttons, text="Reject", command=window.destroy).pack(side=tk.RIGHT, padx=(0, 8))
 
     def _selected_project(self) -> Project | None:
-        selection = self.project_list.curselection()
-        if not selection:
-            return None
-        return self.projects[selection[0]]
+        return self.current_project
+
+    def _refresh_conversation_list_selection(self) -> None:
+        if self.current_project is None or self.current_conversation is None:
+            return
+        current_id = self.current_conversation.id
+        self._reload_conversations()
+        for index, conversation in enumerate(self.conversations):
+            if conversation.id == current_id:
+                self.current_conversation = conversation
+                self.conversation_list.selection_set(index)
+                self.project_label.config(
+                    text=f"{self.current_project.name} — {conversation.title}"
+                )
+                break
 
     def _request_passphrase(self, prompt: str) -> str | None:
         response: queue.Queue[str | None] = queue.Queue(maxsize=1)
@@ -394,6 +540,7 @@ class DesktopApp:
         self._render_transcript()
 
     def _close(self) -> None:
+        self._save_current_conversation()
         if self.agent is not None:
             self.agent.close()
         self.root.destroy()
