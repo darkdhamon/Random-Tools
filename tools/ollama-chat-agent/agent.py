@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import getpass
 import json
 import operator
 import os
 import stat
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -15,6 +17,7 @@ from urllib import error, request
 
 from browser_control import ChromeController
 from config_proposal import ConfigurationProposal
+from credentials import decrypt_portable_credential
 from runtime_policy import load_guidance
 from settings import SETTINGS_SCHEMA, SettingsStore
 
@@ -29,7 +32,9 @@ MANDATORY_RUNTIME_RULES = (
     "data, upload files, submit messages or forms, make purchases, or delete remote data unless "
     "the user explicitly requested that exact action. Configuration changes must use the proposal "
     "tool and remain unapplied until the user reviews the diff and clicks Approve. Never claim a tool succeeded unless its "
-    "result is present."
+    "result is present. Pursue the user's requested outcome until it is complete, the user interrupts "
+    "the task, or a genuine blocker requires information or authority only the user can provide. Do not "
+    "stop after merely describing a plan when available tools can continue the work."
 )
 
 
@@ -88,13 +93,19 @@ def _resolve_path(workspace: Path, supplied_path: str) -> Path:
 
 
 class ToolRegistry:
-    def __init__(self, workspace: Path, browser: ChromeController | None = None):
+    def __init__(
+        self,
+        workspace: Path,
+        browser: ChromeController | None = None,
+        passphrase_prompt: Callable[[str], str | None] | None = None,
+    ):
         self.workspace = workspace.resolve()
         if not self.workspace.is_dir():
             raise ValueError("The configured workspace must be an existing directory")
         self.rules_path = _resolve_path(self.workspace, ".ollama-agent/rules.md")
         self.settings = SettingsStore.for_project(self.workspace)
         self.browser = browser or ChromeController(self.workspace, self.settings.get)
+        self.passphrase_prompt = passphrase_prompt or (lambda prompt: getpass.getpass(f"{prompt}: "))
         self.pending_proposal: ConfigurationProposal | None = None
 
     @property
@@ -246,6 +257,28 @@ class ToolRegistry:
                     },
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "chrome_fill_portable_credential",
+                    "description": (
+                        "Decrypt an approved project portable credential locally and fill Chrome "
+                        "username/password fields without returning either value to the model or log."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "credential_path": {
+                                "type": "string",
+                                "description": "Project-relative *Credential.portable.json path.",
+                            },
+                            "username_selector": {"type": "string"},
+                            "password_selector": {"type": "string"},
+                        },
+                        "required": ["credential_path", "username_selector", "password_selector"],
+                    },
+                },
+            },
         ]
 
     def call(self, name: str, arguments: dict[str, Any]) -> str:
@@ -293,6 +326,26 @@ class ToolRegistry:
                 str(arguments["text"]),
                 bool(arguments.get("clear", True)),
             )
+        if name == "chrome_fill_portable_credential":
+            credential_path = _resolve_path(self.workspace, str(arguments["credential_path"]))
+            self._reject_internal_path(credential_path)
+            if not credential_path.is_file():
+                raise ValueError("Credential record does not exist")
+            site, username, password = decrypt_portable_credential(
+                credential_path,
+                self.passphrase_prompt,
+            )
+            try:
+                self.browser.fill_credentials(
+                    str(arguments["username_selector"]),
+                    str(arguments["password_selector"]),
+                    username,
+                    password,
+                )
+            finally:
+                username = ""
+                password = ""
+            return f"Filled the username and password fields for {site}; secret values were not exposed."
         if name == "propose_configuration":
             proposal = ConfigurationProposal.create(
                 self.workspace,
@@ -316,11 +369,19 @@ class ToolRegistry:
 
 
 class OllamaAgent:
-    def __init__(self, model: str, host: str, workspace: Path, max_tool_rounds: int | None = None):
+    def __init__(
+        self,
+        model: str,
+        host: str,
+        workspace: Path,
+        max_tool_rounds: int | None = None,
+        passphrase_prompt: Callable[[str], str | None] | None = None,
+    ):
         self.model = model
         self.host = host.rstrip("/")
-        self.tools = ToolRegistry(workspace)
+        self.tools = ToolRegistry(workspace, passphrase_prompt=passphrase_prompt)
         self.max_tool_rounds = max_tool_rounds
+        self.cancel_event = threading.Event()
         custom_rules = load_guidance(self.tools.rules_path)
         system_rules = MANDATORY_RUNTIME_RULES
         if custom_rules:
@@ -343,7 +404,7 @@ class OllamaAgent:
                 "messages": self.messages,
                 "tools": self.tools.definitions,
                 "stream": False,
-                "think": False,
+                "think": bool(self.tools.settings.get("ollama.thinking_enabled")),
             }
         ).encode("utf-8")
         api_request = request.Request(
@@ -360,11 +421,14 @@ class OllamaAgent:
             raise RuntimeError(f"Could not reach Ollama at {self.host}: {exc.reason}") from exc
 
     def ask(self, prompt: str, on_tool: Callable[[str, dict[str, Any]], None] | None = None) -> str:
+        self.cancel_event.clear()
         self.messages.append({"role": "user", "content": prompt})
         max_rounds = self.max_tool_rounds
         if max_rounds is None:
             max_rounds = int(self.tools.settings.get("agent.max_tool_rounds"))
         for _ in range(max_rounds + 1):
+            if self.cancel_event.is_set():
+                raise RuntimeError("Task interrupted by user")
             response = self._chat()
             message = response.get("message", {})
             self.messages.append(message)
@@ -372,6 +436,8 @@ class OllamaAgent:
             if not tool_calls:
                 return str(message.get("content", ""))
             for tool_call in tool_calls:
+                if self.cancel_event.is_set():
+                    raise RuntimeError("Task interrupted by user")
                 function = tool_call.get("function", {})
                 name = str(function.get("name", ""))
                 arguments = function.get("arguments") or {}
@@ -379,10 +445,14 @@ class OllamaAgent:
                     on_tool(name, arguments)
                 try:
                     result = self.tools.call(name, arguments)
-                except (KeyError, OSError, PermissionError, UnicodeError, ValueError, SyntaxError) as exc:
-                    result = f"Tool error: {exc}"
+                except Exception as exc:
+                    concise = str(exc).splitlines()[0][:500]
+                    result = f"Tool error ({type(exc).__name__}): {concise}"
                 self.messages.append({"role": "tool", "tool_name": name, "content": result})
         raise RuntimeError("Maximum tool-call rounds exceeded")
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
 
     def close(self) -> None:
         self.tools.close()

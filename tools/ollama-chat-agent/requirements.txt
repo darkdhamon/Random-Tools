@@ -1,1 +1,4 @@
 selenium>=4.27,<5
+cryptography>=51,<52
+winrt-Windows.Foundation==3.2.1
+winrt-Windows.Security.Credentials.UI==3.2.1

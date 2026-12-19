@@ -12,6 +12,7 @@ TOOL_NAMES = (
     "get_local_time", "calculate", "list_files", "read_text_file", "write_text_file",
     "chrome_open_url", "chrome_page_info", "chrome_click", "chrome_type_text",
     "propose_configuration",
+    "chrome_fill_portable_credential",
 )
 
 
@@ -37,8 +38,10 @@ PERMISSION_SETTINGS = tuple(
 )
 
 SETTINGS_SCHEMA = PERMISSION_SETTINGS + (
-    SettingDefinition("agent.max_tool_rounds", "Maximum tool rounds", "Agent", "integer", 8,
-                      "Maximum model/tool exchanges for one prompt.", 1, 20),
+    SettingDefinition("agent.max_tool_rounds", "Maximum tool rounds", "Agent", "integer", 50,
+                      "Emergency ceiling for model/tool exchanges for one prompt.", 1, 200),
+    SettingDefinition("ollama.thinking_enabled", "Enable model thinking", "Agent", "boolean", True,
+                      "Let the local model reason before responding or choosing tools."),
     SettingDefinition("ollama.request_timeout_seconds", "Ollama request timeout", "Agent", "integer", 300,
                       "Seconds to wait for one local model response.", 30, 900, 30),
     SettingDefinition("files.max_bytes", "Maximum text file size", "Files", "integer", 1_000_000,

@@ -11,8 +11,10 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from agent import DEFAULT_HOST, DEFAULT_MODEL, OllamaAgent
 from config_proposal import ConfigurationProposal
+from credentials import redact_tool_arguments
 from projects import Project, ProjectStore
 from settings import SETTINGS_SCHEMA, SettingsStore
+from windows_hello import verify_identity
 
 
 class SettingsEditor(ttk.Frame):
@@ -102,6 +104,8 @@ class DesktopApp:
         self.projects: list[Project] = []
         self.agent: OllamaAgent | None = None
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
+        self.transcript_entries: list[tuple[str, str, str | None]] = []
+        self.sensitive_visible = False
 
         root.title("Local Ollama Agent")
         root.geometry("1050x700")
@@ -141,6 +145,14 @@ class DesktopApp:
         self.prompt.bind("<Return>", lambda _event: self._send())
         self.send_button = ttk.Button(compose, text="Send", command=self._send, state=tk.DISABLED)
         self.send_button.pack(side=tk.LEFT, padx=(8, 0))
+        self.stop_button = ttk.Button(compose, text="Stop", command=self._stop, state=tk.DISABLED)
+        self.stop_button.pack(side=tk.LEFT, padx=(8, 0))
+        self.sensitive_button = ttk.Button(
+            compose,
+            text="Show sensitive details",
+            command=self._toggle_sensitive_details,
+        )
+        self.sensitive_button.pack(side=tk.LEFT, padx=(8, 0))
         self.status = ttk.Label(chat, text=f"Model: {DEFAULT_MODEL}")
         self.status.pack(anchor=tk.W, pady=(6, 0))
 
@@ -187,24 +199,38 @@ class DesktopApp:
         self.project_label.config(text="Select or add a project")
         self.settings_editor._show_empty()
         self.send_button.config(state=tk.DISABLED)
+        self.stop_button.config(state=tk.NORMAL)
 
     def _select_project(self, _event=None) -> None:
         selection = self.project_list.curselection()
         if not selection:
             return
         project = self.projects[selection[0]]
+        self._hide_sensitive_details()
         if self.agent is not None:
             self.agent.close()
-        self.agent = OllamaAgent(DEFAULT_MODEL, DEFAULT_HOST, project.folder)
+        self.agent = OllamaAgent(
+            DEFAULT_MODEL,
+            DEFAULT_HOST,
+            project.folder,
+            passphrase_prompt=self._request_passphrase,
+        )
         self.settings_editor.load_project(project)
         self.project_label.config(text=f"{project.name} — {project.folder}")
         self.send_button.config(state=tk.NORMAL)
         self._append("system", f"Project selected: {project.folder}")
         self.prompt.focus_set()
 
-    def _append(self, role: str, text: str) -> None:
+    def _append(self, role: str, text: str, sensitive_text: str | None = None) -> None:
+        self.transcript_entries.append((role, text, sensitive_text))
+        self._render_transcript()
+
+    def _render_transcript(self) -> None:
         self.transcript.config(state=tk.NORMAL)
-        self.transcript.insert(tk.END, f"{role}> {text}\n\n")
+        self.transcript.delete("1.0", tk.END)
+        for role, redacted, sensitive in self.transcript_entries:
+            text = sensitive if self.sensitive_visible and sensitive is not None else redacted
+            self.transcript.insert(tk.END, f"{role}> {text}\n\n")
         self.transcript.see(tk.END)
         self.transcript.config(state=tk.DISABLED)
 
@@ -220,7 +246,16 @@ class DesktopApp:
 
         def run() -> None:
             try:
-                reply = agent.ask(text, lambda name, args: self.events.put(("tool", f"{name} {args}")))
+                reply = agent.ask(
+                    text,
+                    lambda name, args: self.events.put((
+                        "tool",
+                        (
+                            f"{name} {redact_tool_arguments(name, args)}",
+                            f"{name} {args}",
+                        ),
+                    )),
+                )
                 self.events.put(("reply", reply))
                 if agent.tools.pending_proposal is not None:
                     self.events.put(("proposal", agent.tools.pending_proposal))
@@ -235,12 +270,33 @@ class DesktopApp:
             while True:
                 kind, text = self.events.get_nowait()
                 if kind == "tool":
-                    self._append("tool", str(text))
+                    redacted, sensitive = text
+                    self._append("tool", str(redacted), str(sensitive))
+                elif kind == "secret_request":
+                    prompt, response = text
+                    secret = simpledialog.askstring(
+                        "Credential passphrase",
+                        str(prompt),
+                        show="*",
+                        parent=self.root,
+                    )
+                    response.put(secret)
+                elif kind == "hello_result":
+                    verified, message = text
+                    self.sensitive_button.config(state=tk.NORMAL)
+                    if verified:
+                        self.sensitive_visible = True
+                        self.sensitive_button.config(text="Hide sensitive details")
+                        self._render_transcript()
+                        self.root.after(60_000, self._hide_sensitive_details)
+                    else:
+                        messagebox.showerror("Sensitive details remain hidden", str(message))
                 elif kind == "proposal":
                     self._show_proposal(text)
                 else:
                     self._append("agent" if kind == "reply" else "error", str(text))
                     self.send_button.config(state=tk.NORMAL if self.agent else tk.DISABLED)
+                    self.stop_button.config(state=tk.DISABLED)
                     self.status.config(text=f"Model: {DEFAULT_MODEL}")
         except queue.Empty:
             pass
@@ -288,7 +344,12 @@ class DesktopApp:
                 self.settings_editor.load_project(current)
                 if self.agent is not None:
                     self.agent.close()
-                self.agent = OllamaAgent(DEFAULT_MODEL, DEFAULT_HOST, current.folder)
+                self.agent = OllamaAgent(
+                    DEFAULT_MODEL,
+                    DEFAULT_HOST,
+                    current.folder,
+                    passphrase_prompt=self._request_passphrase,
+                )
             window.destroy()
             self._append("system", "Approved configuration applied exactly as reviewed.")
 
@@ -300,6 +361,37 @@ class DesktopApp:
         if not selection:
             return None
         return self.projects[selection[0]]
+
+    def _request_passphrase(self, prompt: str) -> str | None:
+        response: queue.Queue[str | None] = queue.Queue(maxsize=1)
+        self.events.put(("secret_request", (prompt, response)))
+        return response.get()
+
+    def _stop(self) -> None:
+        if self.agent is not None:
+            self.agent.cancel()
+            self.status.config(text="Stopping after the current local operation…")
+
+    def _toggle_sensitive_details(self) -> None:
+        if self.sensitive_visible:
+            self._hide_sensitive_details()
+            return
+        self.sensitive_button.config(state=tk.DISABLED)
+
+        def verify() -> None:
+            self.events.put((
+                "hello_result",
+                verify_identity("Confirm your identity to reveal sensitive chat details."),
+            ))
+
+        threading.Thread(target=verify, daemon=True).start()
+
+    def _hide_sensitive_details(self) -> None:
+        if not self.sensitive_visible:
+            return
+        self.sensitive_visible = False
+        self.sensitive_button.config(text="Show sensitive details", state=tk.NORMAL)
+        self._render_transcript()
 
     def _close(self) -> None:
         if self.agent is not None:

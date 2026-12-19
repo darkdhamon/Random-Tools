@@ -36,6 +36,8 @@ python desktop.py
 
 Use **Add** to choose a folder and assign a project name. Projects persist between launches in `%LOCALAPPDATA%\OllamaChatAgent\projects.json`. Selecting a project starts a fresh conversation whose file operations are rooted in that folder. The model can list, read, create, and replace text files there, and can open, inspect, click, or type in the controlled Chrome window.
 
+Model thinking is enabled by default. The agent is instructed to continue pursuing the requested outcome until it completes, encounters a genuine user-only blocker, or you click **Stop**. The maximum-tool-round setting is an adjustable emergency ceiling rather than a normal stopping target.
+
 The **Settings** page is generated from the definitions in `settings.py`. Boolean permissions appear as on/off controls and numeric settings appear as sliders. Adding a new definition to that schema automatically adds its validated control. Saving updates the active project's `.ollama-agent/settings.json`; **Reload from JSON** imports manual file edits. A stale Settings page refuses to overwrite a JSON file that changed after the page loaded.
 
 Webpages are untrusted input. Review requests that would upload files, disclose private data, send messages, submit forms, purchase anything, or delete data before allowing the agent to perform them.
@@ -49,6 +51,12 @@ The authoritative enforceable configuration is `.ollama-agent/settings.json`. It
 Plain human-readable project and workflow instructions live separately in `.ollama-agent/rules.md`. Use it for preferences such as how to handle sign-in friction, which sites to use, or repeatable workflow guidance. Markdown is included in the local model's system context but does not grant tool access.
 
 You can also discuss configuration changes in chat. The model may call the proposal tool to draft JSON settings and/or complete Markdown guidance. The desktop shows a color-highlighted file diff, writes nothing before review, and applies the exact proposal only when you click **Approve**. Approval is rejected if either reviewed file changed after the preview. The model cannot click Approve or modify `.ollama-agent` through ordinary file tools.
+
+### Credentials and sensitive transcript details
+
+The `chrome_fill_portable_credential` tool supports the repository's `*Credential.portable.json` format. It asks for the portable passphrase in a masked local desktop prompt, decrypts in process, and fills the selected Chrome username and password fields directly. Neither value is returned to the model or normal transcript. It does not execute a project PowerShell script.
+
+Ordinary Chrome typing is redacted in the visible transcript, as are tool fields named password, passphrase, secret, token, or credential. The unredacted tool call is retained only in application memory. **Show sensitive details** invokes Windows Hello before displaying those retained values and automatically hides them again after 60 seconds. Passwords used by the portable-credential tool are never added to that revealable log.
 
 Neither JSON permissions nor Markdown guidance can disable the assigned-project-folder boundary or create a capability that the application does not expose.
 

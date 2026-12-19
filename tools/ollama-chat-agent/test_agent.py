@@ -98,6 +98,13 @@ class ProjectStoreTests(unittest.TestCase):
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_user_can_interrupt_tool_loop(self):
+        agent = OllamaAgent("test-model", "http://localhost:11434", Path.cwd())
+        agent.cancel_event.set()
+        with patch.object(agent.cancel_event, "clear"):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                agent.ask("keep working")
+
     def test_project_rules_extend_but_do_not_replace_mandatory_rules(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

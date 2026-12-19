@@ -80,6 +80,20 @@ class ChromeController:
         element.send_keys(text)
         return f"Entered text in {css_selector}"
 
+    def fill_credentials(
+        self,
+        username_selector: str,
+        password_selector: str,
+        username: str,
+        password: str,
+    ) -> None:
+        username_field = self.driver.find_element("css selector", username_selector)
+        password_field = self.driver.find_element("css selector", password_selector)
+        username_field.clear()
+        username_field.send_keys(username)
+        password_field.clear()
+        password_field.send_keys(password)
+
     def close(self) -> None:
         if self._driver is not None:
             self._driver.quit()

@@ -21,6 +21,11 @@ class SettingsTests(unittest.TestCase):
             store.save(values)
             self.assertEqual(SettingsStore(store.path).get("agent.max_tool_rounds"), 12)
 
+    def test_thinking_and_persistent_defaults(self):
+        defaults = SettingsStore.defaults()
+        self.assertTrue(defaults["ollama.thinking_enabled"])
+        self.assertEqual(defaults["agent.max_tool_rounds"], 50)
+
 
 class ConfigurationProposalTests(unittest.TestCase):
     def test_proposal_does_not_write_until_approved(self):
