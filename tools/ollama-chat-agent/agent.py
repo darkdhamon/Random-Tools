@@ -434,12 +434,22 @@ class OllamaAgent:
             "content": self.base_system_rules + (f"\n\n{pinned}" if pinned else ""),
         }
 
-    def _request_chat(self, messages: list[dict[str, Any]], include_tools: bool = True) -> dict[str, Any]:
+    def _request_chat(
+        self,
+        messages: list[dict[str, Any]],
+        include_tools: bool = True,
+        on_thinking: Callable[[str], None] | None = None,
+        on_content: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        streaming = on_thinking is not None or on_content is not None
         body: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "stream": False,
+            "stream": streaming,
             "think": bool(self.tools.settings.get("ollama.thinking_enabled")),
+            "options": {
+                "num_ctx": int(self.tools.settings.get("ollama.context_window")),
+            },
         }
         if include_tools:
             body["tools"] = self.tools.definitions
@@ -455,13 +465,54 @@ class OllamaAgent:
         try:
             timeout = int(self.tools.settings.get("ollama.request_timeout_seconds"))
             with request.urlopen(api_request, timeout=timeout) as response:
-                return json.load(response)
+                if not streaming:
+                    return json.load(response)
+                accumulated: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": "",
+                    "thinking": "",
+                }
+                tool_calls: list[dict[str, Any]] = []
+                seen_calls: set[str] = set()
+                for raw_line in response:
+                    if not raw_line.strip():
+                        continue
+                    chunk = json.loads(raw_line)
+                    if chunk.get("error"):
+                        raise RuntimeError(str(chunk["error"]))
+                    partial = chunk.get("message") or {}
+                    thinking = str(partial.get("thinking") or "")
+                    content = str(partial.get("content") or "")
+                    if thinking:
+                        accumulated["thinking"] += thinking
+                        if on_thinking:
+                            on_thinking(thinking)
+                    if content:
+                        accumulated["content"] += content
+                        if on_content:
+                            on_content(content)
+                    for tool_call in partial.get("tool_calls") or []:
+                        key = json.dumps(tool_call, sort_keys=True, ensure_ascii=False)
+                        if key not in seen_calls:
+                            seen_calls.add(key)
+                            tool_calls.append(tool_call)
+                if tool_calls:
+                    accumulated["tool_calls"] = tool_calls
+                return {"message": accumulated}
         except error.URLError as exc:
             raise RuntimeError(f"Could not reach Ollama at {self.host}: {exc.reason}") from exc
 
-    def _chat(self) -> dict[str, Any]:
+    def _chat(
+        self,
+        on_thinking: Callable[[str], None] | None = None,
+        on_content: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
         self._refresh_system_message()
-        return self._request_chat(self.messages)
+        return self._request_chat(
+            self.messages,
+            on_thinking=on_thinking,
+            on_content=on_content,
+        )
 
     def _compact_if_needed(self, on_compact: Callable[[], None] | None = None) -> None:
         threshold = int(self.tools.settings.get("context.max_chars"))
@@ -529,6 +580,8 @@ class OllamaAgent:
         on_tool: Callable[[str, dict[str, Any]], None] | None = None,
         on_tool_result: Callable[[str, str], None] | None = None,
         on_compact: Callable[[], None] | None = None,
+        on_thinking: Callable[[str], None] | None = None,
+        on_thinking_status: Callable[[str], None] | None = None,
     ) -> str:
         self.cancel_event.clear()
         self.logger.info("task_started message_count=%d", len(self.messages) - 1)
@@ -538,16 +591,33 @@ class OllamaAgent:
         max_rounds = self.max_tool_rounds
         if max_rounds is None:
             max_rounds = int(self.tools.settings.get("agent.max_tool_rounds"))
-        for _ in range(max_rounds + 1):
+        thinking_seen = False
+        for round_index in range(max_rounds + 1):
             if self.cancel_event.is_set():
                 self.logger.info("task_interrupted")
                 raise RuntimeError("Task interrupted by user")
             self._compact_if_needed(on_compact)
-            response = self._chat()
+            round_started = False
+
+            def thinking_delta(delta: str) -> None:
+                nonlocal thinking_seen, round_started
+                thinking_seen = True
+                if on_thinking:
+                    if not round_started:
+                        on_thinking(f"\n— Reasoning pass {round_index + 1} —\n")
+                        round_started = True
+                    on_thinking(delta)
+
+            response = self._chat(on_thinking=thinking_delta)
             message = response.get("message", {})
             self.messages.append(message)
             tool_calls = message.get("tool_calls") or []
             if not tool_calls:
+                if not thinking_seen and on_thinking_status:
+                    if bool(self.tools.settings.get("ollama.thinking_enabled")):
+                        on_thinking_status("The model emitted no thinking content for this response.")
+                    else:
+                        on_thinking_status("Thinking is disabled in project settings.")
                 self.logger.info("task_completed message_count=%d", len(self.messages) - 1)
                 return str(message.get("content", ""))
             for tool_call in tool_calls:

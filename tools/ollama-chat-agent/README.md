@@ -38,9 +38,11 @@ Use **Add** to choose a folder and assign a project name. Projects persist betwe
 
 Each project can contain multiple persistent conversations. Use **New conversation** in the sidebar to start another thread, and select any earlier thread to restore its compacted/recent context. Conversation files live under the protected `.ollama-agent/conversations` directory with sensitive tool arguments redacted. The app adds `.ollama-agent/` to the repository's local Git exclude file when possible so runtime state does not appear as source changes.
 
-Model thinking is enabled by default. The agent is instructed to continue pursuing the requested outcome until it completes, encounters a genuine user-only blocker, or you click **Stop**. The maximum-tool-round setting is an adjustable emergency ceiling rather than a normal stopping target.
+Model thinking is enabled by default. When Ollama emits a `message.thinking` stream, the desktop shows it live in a visually separate panel above the transcript; it reports clearly when the selected model emits no thinking instead of fabricating an explanation. The agent is instructed to continue pursuing the requested outcome until it completes, encounters a genuine user-only blocker, or you click **Stop**. The maximum-tool-round setting is an adjustable emergency ceiling rather than a normal stopping target.
 
 The project root `AGENTS.md` is pinned into every conversation. Workflow Markdown whose filename matches the active request is loaded automatically, and any AGENTS/workflow file read during work is pinned for the remainder of the conversation. Older messages are compacted into a durable task summary at the configurable context threshold while the pinned instructions and recent messages remain verbatim.
+
+The **Ollama context window** setting defaults to 32,768 tokens and is sent as `num_ctx` on every request, leaving practical room for pinned instructions, conversation history, tool definitions, and model output. Workflow auto-discovery is limited to Markdown inside an actual `Workflow` directory so unrelated files that merely mention the word are not pinned.
 
 The **Settings** page is generated from the definitions in `settings.py`. Boolean permissions appear as on/off controls and numeric settings appear as sliders. Adding a new definition to that schema automatically adds its validated control. Saving updates the active project's `.ollama-agent/settings.json`; **Reload from JSON** imports manual file edits. A stale Settings page refuses to overwrite a JSON file that changed after the page loaded.
 

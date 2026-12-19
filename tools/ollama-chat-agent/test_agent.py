@@ -98,6 +98,45 @@ class ProjectStoreTests(unittest.TestCase):
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_streams_and_accumulates_thinking_separately(self):
+        class Response(list):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        agent = OllamaAgent("test-model", "http://localhost:11434", Path.cwd())
+        response = Response([
+            b'{"message":{"role":"assistant","thinking":"Check "},"done":false}\n',
+            b'{"message":{"role":"assistant","thinking":"facts."},"done":false}\n',
+            b'{"message":{"role":"assistant","content":"Answer."},"done":true}\n',
+        ])
+        deltas = []
+        with patch("agent.request.urlopen", return_value=response):
+            result = agent._request_chat(
+                [{"role": "user", "content": "Question"}],
+                include_tools=False,
+                on_thinking=deltas.append,
+            )
+        self.assertEqual("".join(deltas), "Check facts.")
+        self.assertEqual(result["message"]["thinking"], "Check facts.")
+        self.assertEqual(result["message"]["content"], "Answer.")
+
+    def test_reports_when_model_emits_no_thinking(self):
+        agent = OllamaAgent("test-model", "http://localhost:11434", Path.cwd())
+        statuses = []
+        with patch.object(
+            agent,
+            "_chat",
+            return_value={"message": {"role": "assistant", "content": "Answer."}},
+        ):
+            self.assertEqual(
+                agent.ask("Question", on_thinking_status=statuses.append),
+                "Answer.",
+            )
+        self.assertEqual(statuses, ["The model emitted no thinking content for this response."])
+
     def test_user_can_interrupt_tool_loop(self):
         agent = OllamaAgent("test-model", "http://localhost:11434", Path.cwd())
         agent.cancel_event.set()
@@ -130,7 +169,7 @@ class AgentLoopTests(unittest.TestCase):
                 {"message": {"role": "assistant", "content": "The answer is 42."}},
             ]
         )
-        with patch.object(agent, "_chat", side_effect=lambda: next(replies)):
+        with patch.object(agent, "_chat", side_effect=lambda **_kwargs: next(replies)):
             self.assertEqual(agent.ask("What is 6 * 7?"), "The answer is 42.")
         tool_message = next(message for message in agent.messages if message["role"] == "tool")
         self.assertEqual(tool_message["content"], "42")

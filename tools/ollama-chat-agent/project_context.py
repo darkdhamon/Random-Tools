@@ -26,7 +26,7 @@ class ProjectContext:
             relative = path.relative_to(self.workspace)
             if any(part.casefold() in {".git", ".ollama-agent"} for part in relative.parts):
                 continue
-            if "workflow" in str(relative).casefold():
+            if any(part.casefold() == "workflow" for part in relative.parts[:-1]):
                 paths.append(path)
         return paths
 

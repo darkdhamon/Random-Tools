@@ -155,6 +155,18 @@ class DesktopApp:
 
         self.project_label = ttk.Label(chat, text="Select or add a project", font=("Segoe UI", 12, "bold"))
         self.project_label.pack(anchor=tk.W)
+        thinking_frame = ttk.LabelFrame(chat, text="Model thinking (live)", padding=4)
+        thinking_frame.pack(fill=tk.X, pady=(8, 0))
+        self.thinking_text = tk.Text(
+            thinking_frame,
+            height=7,
+            state=tk.DISABLED,
+            wrap=tk.WORD,
+            font=("Consolas", 9),
+            background="#f2efff",
+            foreground="#3d2f70",
+        )
+        self.thinking_text.pack(fill=tk.X)
         self.transcript = tk.Text(chat, state=tk.DISABLED, wrap=tk.WORD, font=("Segoe UI", 10))
         self.transcript.pack(fill=tk.BOTH, expand=True, pady=8)
         compose = ttk.Frame(chat)
@@ -308,6 +320,7 @@ class DesktopApp:
                 ("system", f"Project selected: {self.current_project.folder}", None)
             )
         if self.current_conversation:
+            last_thinking = ""
             for message in self.current_conversation.messages:
                 role = str(message.get("role", ""))
                 content = str(message.get("content", ""))
@@ -320,7 +333,28 @@ class DesktopApp:
                     )
                 if role == "tool" and content.startswith("Tool error"):
                     self.transcript_entries.append(("tool-result", content, None))
+                if message.get("thinking"):
+                    last_thinking = str(message["thinking"])
+            self._replace_thinking(
+                last_thinking or "No saved thinking content for the latest response."
+            )
         self._render_transcript()
+
+    def _replace_thinking(self, text: str) -> None:
+        self.thinking_text.config(state=tk.NORMAL)
+        self.thinking_text.delete("1.0", tk.END)
+        self.thinking_text.insert(tk.END, text)
+        self.thinking_text.see(tk.END)
+        self.thinking_text.config(state=tk.DISABLED)
+
+    def _append_thinking(self, text: str) -> None:
+        self.thinking_text.config(state=tk.NORMAL)
+        current = self.thinking_text.get("1.0", tk.END).strip()
+        if current == "Waiting for thinking content from Ollama…":
+            self.thinking_text.delete("1.0", tk.END)
+        self.thinking_text.insert(tk.END, text)
+        self.thinking_text.see(tk.END)
+        self.thinking_text.config(state=tk.DISABLED)
 
     def _save_current_conversation(self) -> None:
         if self.current_project is None or self.current_conversation is None or self.agent is None:
@@ -357,6 +391,7 @@ class DesktopApp:
             return
         self.prompt.delete(0, tk.END)
         self._append("you", text)
+        self._replace_thinking("Waiting for thinking content from Ollama…")
         self.send_button.config(state=tk.DISABLED)
         self.stop_button.config(state=tk.NORMAL)
         self.busy = True
@@ -379,6 +414,8 @@ class DesktopApp:
                         if result.startswith("Tool error") else None
                     ),
                     on_compact=lambda: self.events.put(("compacted", "Older context compacted.")),
+                    on_thinking=lambda delta: self.events.put(("thinking_delta", delta)),
+                    on_thinking_status=lambda status: self.events.put(("thinking_status", status)),
                 )
                 self.events.put(("reply", reply))
                 if agent.tools.pending_proposal is not None:
@@ -398,6 +435,10 @@ class DesktopApp:
                     self._append("tool", str(redacted), str(sensitive))
                 elif kind == "tool_result":
                     self._append("tool-result", str(text))
+                elif kind == "thinking_delta":
+                    self._append_thinking(str(text))
+                elif kind == "thinking_status":
+                    self._replace_thinking(str(text))
                 elif kind == "secret_request":
                     prompt, response = text
                     secret = simpledialog.askstring(
