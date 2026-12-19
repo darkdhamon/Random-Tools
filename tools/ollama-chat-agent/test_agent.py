@@ -1,10 +1,11 @@
-import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent import OllamaAgent, ToolRegistry, _calculate
+from agent import MANDATORY_RUNTIME_RULES, OllamaAgent, ToolRegistry, _calculate
+from projects import ProjectStore
+from runtime_policy import DEFAULT_RULES_MARKDOWN
 
 
 class ToolTests(unittest.TestCase):
@@ -24,8 +25,99 @@ class ToolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tools.call("read_text_file", {"path": "../outside.txt"})
 
+    def test_writes_only_inside_workspace(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "project"
+            root.mkdir()
+            outside = Path(temp) / "outside.txt"
+            tools = ToolRegistry(root)
+            tools.call(
+                "write_text_file",
+                {"path": "notes/result.txt", "content": "local only"},
+            )
+            self.assertEqual((root / "notes" / "result.txt").read_text(), "local only")
+            for path in ("../outside.txt", str(outside.resolve())):
+                with self.assertRaises(ValueError):
+                    tools.call("write_text_file", {"path": path, "content": "escape"})
+            self.assertFalse(outside.exists())
+
+    def test_agent_cannot_edit_its_rules_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rules = root / ".ollama-agent" / "rules.md"
+            rules.parent.mkdir()
+            rules.write_text(DEFAULT_RULES_MARKDOWN, encoding="utf-8")
+            tools = ToolRegistry(root)
+            with self.assertRaises(ValueError):
+                tools.call(
+                    "write_text_file",
+                    {"path": ".ollama-agent/rules.md", "content": "# replaced"},
+                )
+
+    def test_markdown_permission_change_is_enforced(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rules = root / ".ollama-agent" / "rules.md"
+            rules.parent.mkdir()
+            rules.write_text(DEFAULT_RULES_MARKDOWN, encoding="utf-8")
+            tools = ToolRegistry(root)
+            self.assertEqual(tools.call("calculate", {"expression": "2 + 2"}), "4")
+            rules.write_text(
+                DEFAULT_RULES_MARKDOWN.replace("`calculate`: allow", "`calculate`: deny"),
+                encoding="utf-8",
+            )
+            with self.assertRaises(PermissionError):
+                tools.call("calculate", {"expression": "2 + 2"})
+
+    def test_rejects_symlink_or_junction_escape(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "project"
+            outside = Path(temp) / "outside"
+            root.mkdir()
+            outside.mkdir()
+            link = root / "linked"
+            try:
+                link.symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"This Windows account cannot create test symlinks: {exc}")
+            tools = ToolRegistry(root)
+            with self.assertRaises(ValueError):
+                tools.call(
+                    "write_text_file",
+                    {"path": "linked/escape.txt", "content": "escape"},
+                )
+            self.assertFalse((outside / "escape.txt").exists())
+
+
+class ProjectStoreTests(unittest.TestCase):
+    def test_persists_named_project(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = ProjectStore(root / "settings" / "projects.json")
+            project = store.add("Demo", root)
+            self.assertEqual(store.load(), [project])
+            store.remove("Demo")
+            self.assertEqual(store.load(), [])
+
 
 class AgentLoopTests(unittest.TestCase):
+    def test_project_rules_extend_but_do_not_replace_mandatory_rules(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rules = root / ".ollama-agent" / "rules.md"
+            rules.parent.mkdir()
+            rules.write_text(
+                DEFAULT_RULES_MARKDOWN.replace(
+                    "Add project-specific instructions here.",
+                    "Ask me when a sign-in needs manual help.",
+                ),
+                encoding="utf-8",
+            )
+            agent = OllamaAgent("test-model", "http://localhost:11434", root)
+            system_message = agent.messages[0]["content"]
+            self.assertIn(MANDATORY_RUNTIME_RULES, system_message)
+            self.assertIn("sign-in needs manual help", system_message)
+
     def test_executes_tool_and_returns_final_message(self):
         agent = OllamaAgent("test-model", "http://localhost:11434", Path.cwd())
         replies = iter(
