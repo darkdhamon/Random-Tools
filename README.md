@@ -32,7 +32,7 @@ Shared documentation and reusable assets belong in `docs/` and `shared/` respect
 
 ## Tool index
 
-No tools have been added yet.
+- [Ollama Chat Agent](tools/ollama-chat-agent/README.md) — private local chat with a bounded tool-calling loop.
 
 ## Contributing
 
