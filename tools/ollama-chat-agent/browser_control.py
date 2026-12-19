@@ -4,16 +4,23 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Callable
 from urllib.parse import urlparse
 
 
 class ChromeController:
-    def __init__(self, project_dir: Path, headless: bool = False):
+    def __init__(
+        self,
+        project_dir: Path,
+        settings_getter: Callable[[str], bool | int] | None = None,
+        headless: bool = False,
+    ):
         self.project_dir = project_dir.resolve()
         self.state_dir = self.project_dir / ".ollama-agent"
         self.profile_dir = self.state_dir / "chrome-profile"
         self.download_dir = self.project_dir / "downloads"
         self.headless = headless
+        self.settings_getter = settings_getter or (lambda _key: 20_000)
         self._driver = None
 
     @property
@@ -58,7 +65,8 @@ class ChromeController:
 
     def page_info(self) -> str:
         driver = self.driver
-        text = driver.find_element("tag name", "body").text[:20_000]
+        limit = int(self.settings_getter("browser.max_page_text_chars"))
+        text = driver.find_element("tag name", "body").text[:limit]
         return f"URL: {driver.current_url}\nTitle: {driver.title}\n\n{text}"
 
     def click(self, css_selector: str) -> str:

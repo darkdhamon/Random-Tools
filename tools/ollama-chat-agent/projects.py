@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from runtime_policy import DEFAULT_RULES_MARKDOWN
+from settings import SettingsStore
 
 
 def app_data_dir() -> Path:
@@ -59,6 +60,7 @@ class ProjectStore:
         if not rules_path.exists():
             rules_path.parent.mkdir(parents=True, exist_ok=True)
             rules_path.write_text(DEFAULT_RULES_MARKDOWN, encoding="utf-8")
+        SettingsStore.for_project(resolved).ensure_exists()
         projects.append(project)
         self.save(projects)
         return project

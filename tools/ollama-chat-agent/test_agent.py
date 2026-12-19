@@ -6,6 +6,7 @@ from unittest.mock import patch
 from agent import MANDATORY_RUNTIME_RULES, OllamaAgent, ToolRegistry, _calculate
 from projects import ProjectStore
 from runtime_policy import DEFAULT_RULES_MARKDOWN
+from settings import SettingsStore
 
 
 class ToolTests(unittest.TestCase):
@@ -41,31 +42,27 @@ class ToolTests(unittest.TestCase):
                     tools.call("write_text_file", {"path": path, "content": "escape"})
             self.assertFalse(outside.exists())
 
-    def test_agent_cannot_edit_its_rules_file(self):
+    def test_agent_cannot_edit_its_configuration_files(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             rules = root / ".ollama-agent" / "rules.md"
             rules.parent.mkdir()
             rules.write_text(DEFAULT_RULES_MARKDOWN, encoding="utf-8")
             tools = ToolRegistry(root)
-            with self.assertRaises(ValueError):
-                tools.call(
-                    "write_text_file",
-                    {"path": ".ollama-agent/rules.md", "content": "# replaced"},
-                )
+            for path in (".ollama-agent/rules.md", ".ollama-agent/settings.json"):
+                with self.assertRaises(ValueError):
+                    tools.call("write_text_file", {"path": path, "content": "replaced"})
 
-    def test_markdown_permission_change_is_enforced(self):
+    def test_json_permission_change_is_enforced(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            rules = root / ".ollama-agent" / "rules.md"
-            rules.parent.mkdir()
-            rules.write_text(DEFAULT_RULES_MARKDOWN, encoding="utf-8")
+            store = SettingsStore.for_project(root)
+            store.save({})
             tools = ToolRegistry(root)
             self.assertEqual(tools.call("calculate", {"expression": "2 + 2"}), "4")
-            rules.write_text(
-                DEFAULT_RULES_MARKDOWN.replace("`calculate`: allow", "`calculate`: deny"),
-                encoding="utf-8",
-            )
+            values = store.load()
+            values["permission.calculate"] = False
+            store.save(values)
             with self.assertRaises(PermissionError):
                 tools.call("calculate", {"expression": "2 + 2"})
 
@@ -108,7 +105,7 @@ class AgentLoopTests(unittest.TestCase):
             rules.parent.mkdir()
             rules.write_text(
                 DEFAULT_RULES_MARKDOWN.replace(
-                    "Add project-specific instructions here.",
+                    "Describe project-specific browser habits, sign-in handling, repeatable tasks, and other human workflow preferences here.",
                     "Ask me when a sign-in needs manual help.",
                 ),
                 encoding="utf-8",

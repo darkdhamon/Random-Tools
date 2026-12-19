@@ -36,30 +36,21 @@ python desktop.py
 
 Use **Add** to choose a folder and assign a project name. Projects persist between launches in `%LOCALAPPDATA%\OllamaChatAgent\projects.json`. Selecting a project starts a fresh conversation whose file operations are rooted in that folder. The model can list, read, create, and replace text files there, and can open, inspect, click, or type in the controlled Chrome window.
 
+The **Settings** page is generated from the definitions in `settings.py`. Boolean permissions appear as on/off controls and numeric settings appear as sliders. Adding a new definition to that schema automatically adds its validated control. Saving updates the active project's `.ollama-agent/settings.json`; **Reload from JSON** imports manual file edits. A stale Settings page refuses to overwrite a JSON file that changed after the page loaded.
+
 Webpages are untrusted input. Review requests that would upload files, disclose private data, send messages, submit forms, purchase anything, or delete data before allowing the agent to perform them.
 
 ### Standalone runtime boundaries
 
 This application is independent of Codex and does not use or require Codex Computer Use. Its browser support is implemented directly with Selenium and its own local runtime rules. The exposed browser tools can navigate HTTP(S), read page text, click CSS-selected elements, and type text. There is no shell execution, arbitrary JavaScript, file-upload, browser-profile escape, or unrestricted filesystem tool. These code-level limits remain in force even when the model is instructed otherwise.
 
-Workflow guidance and tool authorization are configurable per project in `.ollama-agent/rules.md`. The desktop app creates a documented starter file when a project is added. Under `## Tool permissions`, set each known tool to `allow` or `deny`; the file is reparsed and validated before every tool call, so saving a change immediately changes runtime authorization. Put human instructions—such as how to pause for sign-in help, which sites to use, or preferred browser habits—under `## Workflow guidance`.
+The authoritative enforceable configuration is `.ollama-agent/settings.json`. It contains validated tool permissions and numeric runtime settings. Values are reread at execution time, so saving a UI or manual JSON change immediately affects the next tool call. Unknown keys, incorrect types, and out-of-range values fail closed. Future repeatable-task capabilities—Git, for example—can add their own tool and permission definition to the same schema; this version does not expose Git or shell execution.
 
-The model's file tools cannot read or alter `.ollama-agent`, so it cannot grant itself permissions or inspect its Chrome profile. Edit `rules.md` yourself in the project folder. Markdown permissions cannot override the mandatory assigned-folder boundary or create capabilities the application does not expose. An invalid, duplicate, or unknown permission entry fails closed by stopping tool execution with a visible error.
+Plain human-readable project and workflow instructions live separately in `.ollama-agent/rules.md`. Use it for preferences such as how to handle sign-in friction, which sites to use, or repeatable workflow guidance. Markdown is included in the local model's system context but does not grant tool access.
 
-Example:
+You can also discuss configuration changes in chat. The model may call the proposal tool to draft JSON settings and/or complete Markdown guidance. The desktop shows a color-highlighted file diff, writes nothing before review, and applies the exact proposal only when you click **Approve**. Approval is rejected if either reviewed file changed after the preview. The model cannot click Approve or modify `.ollama-agent` through ordinary file tools.
 
-```markdown
-## Tool permissions
-
-- `read_text_file`: allow
-- `write_text_file`: deny
-- `chrome_open_url`: allow
-- `chrome_click`: deny
-
-## Workflow guidance
-
-If a sign-in challenge appears, tell me what is needed and wait for help.
-```
+Neither JSON permissions nor Markdown guidance can disable the assigned-project-folder boundary or create a capability that the application does not expose.
 
 ## Terminal app
 
