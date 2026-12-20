@@ -174,6 +174,30 @@ class AgentLoopTests(unittest.TestCase):
         tool_message = next(message for message in agent.messages if message["role"] == "tool")
         self.assertEqual(tool_message["content"], "42")
 
+    def test_blocks_identical_failed_tool_retry_in_unchanged_state(self):
+        agent = OllamaAgent("test-model", "http://localhost:11434", Path.cwd())
+        failed_call = {
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "function": {
+                        "name": "chrome_type_text",
+                        "arguments": {"css_selector": "#missing", "text": "value"},
+                    }
+                }],
+            }
+        }
+        replies = iter([failed_call, failed_call, {"message": {"role": "assistant", "content": "Diagnosed."}}])
+        with patch.object(agent, "_chat", side_effect=lambda **_kwargs: next(replies)):
+            with patch.object(agent.tools, "call", side_effect=ValueError("missing element")) as tool_call:
+                self.assertEqual(agent.ask("Try the field"), "Diagnosed.")
+
+        tool_call.assert_called_once()
+        tool_messages = [message["content"] for message in agent.messages if message["role"] == "tool"]
+        self.assertIn("Tool error (ValueError): missing element", tool_messages[0])
+        self.assertIn("exact action already failed", tool_messages[1])
+
 
 if __name__ == "__main__":
     unittest.main()
